@@ -6,6 +6,7 @@ using RenderingLibrary;
 using SkiaSharp;
 using Checkers;
 using GumService=Gum.GumService;
+using GumServiceSkiaExtensions=Gum.GumServiceSkiaExtensions;
 
 namespace CheckersPlay;
 
@@ -39,7 +40,7 @@ public sealed class GameScreen : IDisposable
     private void Open(string name,string project,string saved,float scale)
     {
         var service=GumService.Default;if(service.IsInitialized)service.Uninitialize();
-        service.Initialize(surface.Canvas,Width,name=="Title"?Height-(int)MathF.Ceiling(FooterHeight(scale)):Height,project);service.EnableExpandToWindow(scale);
+        service.Initialize(surface.Canvas,Width,name=="Title"?Height-(int)MathF.Ceiling(FooterHeight(scale)):Height,project);GumServiceSkiaExtensions.EnableExpandToWindow(service,scale);
         loaded=ObjectFinder.Self.GumProjectSave??throw new InvalidDataException("Gum could not load CheckersUi.gumj.");
         shown=loaded.Screens.Single(s=>s.Name==name).ToGraphicalUiElement(SystemManagers.Default,addToManagers:false);shown.AddToRoot();
         screen=name;stamp=saved;Zoom=scale;Reloads++;

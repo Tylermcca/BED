@@ -4,6 +4,34 @@ Notable changes to BED are recorded here, following [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
+BED 0.6 brings sprite animation. You can watch a sprite's animations play and change them on a timeline. It also makes games lighter on small and older computers.
+
+### Added
+
+- **Sprite animation** panel: pick a sprite in your project and watch its clips play. You can change the speed, pause, step a frame at a time, zoom, flip it, and show its anchor and points.
+- **Animation editor**: change a clip on its timeline. Choose the picture each frame shows and how long it stays, then insert, duplicate, move or remove frames. A clip can loop or play once. Add named points, such as a hand, set the pivot, and make or rename clips. Every change can be undone and redone. **Save clips** checks the sheet before it writes it, and unsaved edits ask before they're thrown away.
+- A **Made with BED** launch screen games can show, with an optional layer behind and in front of the mark.
+- A game can let its window sleep while it has nothing to draw (`EditorAppOptions.IdleWait`): the loop waits on input, a resize or a timer instead of drawing every frame. Drawing done in software (a Vulkan device that is the CPU, such as llvmpipe) can be capped with `EditorAppOptions.SoftwareFrameRate`, and any game can cap its frames with `EditorAppOptions.FrameRate`. All are off unless a game asks.
+- An OpenGL 2.1 fallback for graphics chips with no core profile, such as the Raspberry Pi 3's. It draws and swaps on its own thread, beside the next frame's work.
+- `EditorApp.Timings`: how long rendering and swapping took and what the last frames drew, for a game's own log. `EditorApp.GraphicsCard` names the card it draws with.
+- A passive item can take keyboard and screen-reader focus without being pressed (`Ui.FocusOnly`).
+- A game can open without screen-reader support when that library won't start (`WithoutAccessibility`), and drop a tap a touch screen sends twice (`DropEchoedClicks`).
+
+### Changed
+
+- Gum screens use Gum's stable release, 2026.12.2.1, instead of a preview.
+- Frames that haven't changed skip the graphics card's work, and pictures let go of their memory copy once it's uploaded.
+- Child programs start with a clean build environment, and BED's own tests pass on a clean Windows PC with no graphics driver.
+
+### Fixed
+
+- A game no longer crashes when an older graphics chip runs short of memory. It tries again next frame, and the game is told so it can free some.
+- A repeating key, or a key BED doesn't know, no longer keeps a sleeping window awake. Only real input wakes it.
+- Checking whether a frame changed is much faster: one quick fingerprint a frame, shared by everything that asks.
+- Gum's stable release fixes the preview's rough edges; new games made by BED use it too, and the package notices match.
+
 ## [0.5.1] - 2026-11-22
 
 Fixes from testing 0.5.0 on a fresh Windows PC. Please keep trying to break it, and tell us what goes wrong with **Help > Report a problem**.

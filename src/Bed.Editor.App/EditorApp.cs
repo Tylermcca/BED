@@ -21,6 +21,40 @@ using ImGui = Brutal.ImGuiApi.ImGui;
 public sealed record EditorAppOptions(string Title = "BED", int Width = 1600, int Height = 900, bool Validation = false, bool OpenGl = false, string? LayoutPath = null, bool PopOutWindows = true)
 {
     internal bool FitStartupWorkArea { get; init; }
+
+    /// <summary>A game's window opens without screen-reader support when it can't start (Proton on a Steam Deck or Linux, where
+    /// Windows' UI Automation may be missing), the reason in <see cref="EditorApp.AccessibilityFailure"/>; BED's own window refuses to
+    /// open, as before.</summary>
+    public bool AccessibilityOptional { get; init; }
+
+    /// <summary>Open the window with no screen-reader support at all, never loading accesskit (a game under Proton/Wine, where the
+    /// library loads but the window crashed on the first touch, press or click: a game on a Steam Deck, 2026-11-27).</summary>
+    public bool WithoutAccessibility { get; init; }
+
+    /// <summary>Drop a press that comes within a few milliseconds of the same button's release, and its release: a touch screen under
+    /// Proton/Wine (a Steam Deck) sends every tap twice, which no hand can do with a mouse.</summary>
+    public bool DropEchoedClicks { get; init; }
+
+    /// <summary>The app's "nothing to draw": read before each frame, how many seconds the window may sleep (0 or less: draw now). While it
+    /// allows, the loop waits on the OS's events with that timeout instead of polling and presenting every frame; any input, a resize or
+    /// the timeout wakes it, and a frame is drawn. Null (the default) draws every frame, as always. See <see cref="FramePacer"/>.</summary>
+    public Func<double>? IdleWait { get; init; }
+
+    /// <summary>The most frames a second when the drawing is done in software (a Vulkan device of type CPU, such as Mesa's llvmpipe on a
+    /// Raspberry Pi): 0 (the default) for no cap. A graphics card is never capped.</summary>
+    public int SoftwareFrameRate { get; init; }
+
+    /// <summary>The most frames a second, asked once the window knows how it draws (<see cref="EditorApp.Renderer"/>,
+    /// <see cref="EditorApp.SoftwareRenderer"/>): a game caps a weak GPU's frames so they come evenly. 0 for no cap. Null (the default)
+    /// keeps <see cref="SoftwareFrameRate"/>'s cap for software drawing only.</summary>
+    public Func<int>? FrameRate { get; init; }
+
+    /// <summary>Read before each frame is drawn: while true, a frame the same as the one on the screen isn't drawn or presented
+    /// (<see cref="StillFrames"/>). Null (the default) draws every frame, as always.</summary>
+    public Func<bool>? SkipStillFrames { get; init; }
+    /// <summary>With OpenGL, skip 4.1 core and draw on a 2.1 context with BED's own renderer, as a GPU with nothing newer does (the
+    /// Raspberry Pi 3). The environment variable <c>BED_OPENGL=2.1</c> does the same without a rebuild.</summary>
+    public bool OpenGl21 { get; init; }
 }
 
 /// <summary>
@@ -50,6 +84,7 @@ public static class EditorApp
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(configure);
         ArgumentNullException.ThrowIfNull(draw);
+        SoftwareRenderer = false;
 
         // Vulkan where there is one; OpenGL where there isn't, or where Vulkan won't start (found on the user's laptop, 2026-11-03:
         // no vulkan-1.dll). Asking for OpenGL in the options skips Vulkan.
@@ -64,10 +99,10 @@ public static class EditorApp
             var window = CreateHostWindow(options);
             if (window.IsNull()) throw new InvalidOperationException("GLFW could not create the editor window.");
             AccessKitWindowBridge? accessibility;
-            try { accessibility = AttachAccessibility(window, options.Title); }
+            try { accessibility = AttachAccessibility(window, options); }
             catch { window.Dispose(); throw; }
             WindowRenderer renderer;
-            try { renderer = new WindowRenderer(window, options.Validation); }
+            try { renderer = new WindowRenderer(window, options.Validation); GraphicsCard = renderer.DeviceName; SoftwareRenderer = renderer.Software; }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 // Vulkan is there but won't draw here (an old driver, no suitable GPU): OpenGL instead, in a fresh window.
@@ -89,7 +124,7 @@ public static class EditorApp
             }
             try
             {
-                using (renderer) Loop(window, renderer, configure, draw, fileDialogs, close, title, options.Title, accessibility, drop, options.LayoutPath, options.PopOutWindows);
+                using (renderer) Loop(window, renderer, configure, draw, fileDialogs, close, title, options.Title, accessibility, drop, options.LayoutPath, options.PopOutWindows, Pacer(options, window), options.SkipStillFrames);
             }
             finally
             {
@@ -103,8 +138,119 @@ public static class EditorApp
         }
     }
 
-    /// <summary>What the last <see cref="Run"/> drew with: "Vulkan" or "OpenGL".</summary>
+    /// <summary>What the last <see cref="Run"/> drew with: "Vulkan", "OpenGL" (4.1 core) or "OpenGL 2.1".</summary>
     public static string Renderer { get; private set; } = "";
+
+    /// <summary>The graphics card Vulkan or OpenGL 2.1 draws with (its driver's name for it); null with OpenGL 4.1.</summary>
+    public static string? GraphicsCard { get; private set; }
+
+    /// <summary>Whether the last <see cref="Run"/> draws in software: its Vulkan device is a CPU (Mesa's llvmpipe). False with OpenGL,
+    /// whose renderer isn't asked.</summary>
+    public static bool SoftwareRenderer { get; private set; }
+
+    /// <summary>Times the window's loop slept because the app had nothing to draw (<see cref="EditorAppOptions.IdleWait"/>), since it opened.</summary>
+    public static long IdleSleeps => pacer?.IdleSleeps ?? 0;
+
+    /// <summary>The time spent drawing frames' triangles and showing them, and what they held, since the window opened (L-138: on a
+    /// Raspberry Pi much of a frame's time was outside the app's own work). Render: the renderer's RenderDrawData (with Vulkan, also
+    /// acquiring and presenting the image); Swap: OpenGL's SwapBuffers. Vertices and Commands are the draw data's totals.</summary>
+    public static FrameTimings Timings { get; } = new();
+
+    /// <summary>What the OpenGL 2.1 renderer holds on the GPU (F-145): its textures and their bytes, the vertex and index buffer storage
+    /// the last frame drew from, and how many GPU allocations have failed. Zeros on another renderer. Any thread.</summary>
+    public static (int Textures, long TextureBytes, long BufferBytes, long OutOfMemory) GpuHeld => OpenGl2Backend.Held;
+
+    /// <summary>Raised on the rendering thread when the OpenGL 2.1 renderer found the GPU out of memory: what it was making and its bytes.
+    /// The texture is made again on a later frame, a list without a buffer isn't drawn that frame. A handler must not touch ImGui.</summary>
+    public static event Action<string, long>? GpuOutOfMemory
+    {
+        add => OpenGl2Backend.OutOfMemory += value;
+        remove => OpenGl2Backend.OutOfMemory -= value;
+    }
+
+    /// <summary>Whether the window draws on a render thread of its own (GL 2.1, L-149); BED_RENDER_THREAD=0 turns it off.</summary>
+    public static bool RenderThread { get; private set; }
+
+    /// <summary>Seconds the window's loop slept because the app had nothing to draw, since it opened.</summary>
+    public static double IdleSeconds => pacer?.IdleSeconds ?? 0;
+
+    private static FramePacer? pacer;
+
+    /// <summary>Frames not drawn because they were the same as the one on the screen (<see cref="StillFrames"/>), since the window opened.</summary>
+    public static long StillFramesSkipped => stillFrames?.Skipped ?? 0;
+
+    private static StillFrames? stillFrames;
+
+    // How long a skipped frame waits on the window's events, in place of the swap's vsync wait.
+    private const double StillFrameWait = 1.0 / 60;
+
+    private static double Now => System.Diagnostics.Stopwatch.GetElapsedTime(0).TotalSeconds;
+
+    // Still frames are skipped only where the app asks (SkipStillFrames): elsewhere every frame is drawn, as always. The window
+    // system's own reasons to draw (exposed, refocused, restored, shown) draw the next frame whatever it holds.
+    private static StillFrames? StillFor(bool on, GlfwWindow window)
+    {
+        stillFrames = on ? new StillFrames() : null;
+        if (stillFrames is { } still)
+        {
+            window.OnRefresh += _ => still.Invalidate();
+            window.OnFocus += (_, _) => still.Invalidate();
+            window.OnIconify += (_, _) => still.Invalidate();
+        }
+        return stillFrames;
+    }
+
+    private static FramePacer Pacer(EditorAppOptions options, GlfwWindow window) => pacer = new FramePacer(options.IdleWait,
+        options.FrameRate?.Invoke() ?? (SoftwareRenderer ? options.SoftwareFrameRate : 0), () => System.Diagnostics.Stopwatch.GetElapsedTime(0).TotalSeconds,
+        Glfw.WaitEventsTimeout, Glfw.PollEvents, options.IdleWait is null ? null : RealInput.On(window));
+
+    /// <summary>Counts the window's events that should wake an idle wait: keys pressed and let go (never a key's repeat or an unknown
+    /// key), the mouse, scrolling, a resize, focus, refresh, iconify and drops. Text (char) events come with their key's press.
+    /// INVENTED.</summary>
+    internal static class RealInput
+    {
+        private static long count;
+        private static GlfwWindow? hooked;
+
+        internal static long Count => Interlocked.Read(ref count);
+
+        /// <summary>Whether a key event is real input: a press or release of a known key.</summary>
+        internal static bool Counts(GlfwKey key, GlfwKeyAction action) => key != GlfwKey.Unknown && action != GlfwKeyAction.Repeat;
+
+        internal static Func<long> On(GlfwWindow window)
+        {
+            if (!ReferenceEquals(hooked, window))
+            {
+                hooked = window;
+                window.OnKey += (_, key, _, action, _) => { if (Counts(key, action)) Interlocked.Increment(ref count); };
+                window.OnMouseButton += (_, _, _, _) => Interlocked.Increment(ref count);
+                window.OnCursorPos += (_, _) => Interlocked.Increment(ref count);
+                window.OnCursorEnter += (_, _) => Interlocked.Increment(ref count);
+                window.OnScroll += (_, _) => Interlocked.Increment(ref count);
+                window.OnSize += (_, _) => Interlocked.Increment(ref count);
+                window.OnFramebufferSize += (_, _) => Interlocked.Increment(ref count);
+                window.OnFocus += (_, _) => Interlocked.Increment(ref count);
+                window.OnRefresh += _ => Interlocked.Increment(ref count);
+                window.OnIconify += (_, _) => Interlocked.Increment(ref count);
+                window.OnMaximize += (_, _) => Interlocked.Increment(ref count);
+                window.OnContentScale += (_, _) => Interlocked.Increment(ref count);
+                window.OnClose += _ => Interlocked.Increment(ref count);
+                window.OnDrop += (_, _, _) => Interlocked.Increment(ref count);
+            }
+            return () => Count;
+        }
+    }
+    /// <summary>Why OpenGL 4.1 core wasn't used, when the window fell back to 2.1; null otherwise.</summary>
+    public static string? OpenGlCoreFailure { get; private set; }
+
+    /// <summary>With OpenGL 2.1: the driver's version and which extensions the renderer uses, for the log; null otherwise.</summary>
+    public static string? OpenGlDetails { get; private set; }
+
+    /// <summary>The swap interval: 1 (wait for the screen's refresh), or on the GL 2.1 path what BED_SWAP_INTERVAL says, 0 to 4 (
+    /// L-197: on the Pi every swap sometimes took about 980 ms, as if each refresh wait timed out after a second; with 0 the app's own
+    /// frame cap paces the frames).</summary>
+    internal static int SwapIntervalFor(bool gl21, string? setting) =>
+        gl21 && int.TryParse(setting, out var interval) && interval is >= 0 and <= 4 ? interval : 1;
 
     /// <summary>Why Vulkan wasn't used, when it was there but wouldn't start; null otherwise.</summary>
     public static string? VulkanFailure { get; private set; }
@@ -153,9 +299,60 @@ public static class EditorApp
                 window.Position = origin + new int2(left + (area.X - size.X - left - right) / 2,
                     top + (area.Y - size.Y - top - bottom) / 2);
             }
+            if (options.DropEchoedClicks && !window.IsNull()) EchoedClicks.Install(window);
             return window;
         }
         finally { if (hidden) Glfw.WindowHint(GlfwWindowHint.Visible, 1); }
+    }
+
+    /// <summary>Sits in front of the window's own mouse-button callback and drops a press that follows the same button's release by
+    /// under <see cref="Gap"/>, with the release that ends it (<see cref="EditorAppOptions.DropEchoedClicks"/>). INVENTED.</summary>
+    private static unsafe class EchoedClicks
+    {
+        internal static readonly TimeSpan Gap = TimeSpan.FromMilliseconds(45);
+        private static GlfwMouseButtonUnmanagedCallback? next, filter;   // kept alive for as long as the window
+        private static readonly long[] releasedAt = new long[8];
+        private static readonly bool[] dropping = new bool[8];
+
+        internal static void Install(GlfwWindow window)
+        {
+            filter = OnButton;
+            next = Glfw.PInvoke.SetMouseButtonCallback(window, filter);
+        }
+
+        private static void OnButton(GlfwWindowHandle* window, int button, int action, int mods)
+        {
+            var b = button is >= 0 and < 8 ? button : -1;
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (b >= 0)
+            {
+                if (action == (int)GlfwButtonAction.Press && releasedAt[b] != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(releasedAt[b], now) < Gap)
+                { dropping[b] = true; return; }
+                if (action == (int)GlfwButtonAction.Release)
+                {
+                    if (dropping[b]) { dropping[b] = false; return; }
+                    releasedAt[b] = now;
+                }
+            }
+            next?.Invoke(window, button, action, mods);
+        }
+    }
+
+    /// <summary>Why screen-reader support didn't start, for a window that opened without it; null otherwise.</summary>
+    public static string? AccessibilityFailure { get; private set; }
+
+    private static bool accessibilityOptional, accessibilityStopped;
+
+    private static AccessKitWindowBridge? AttachAccessibility(GlfwWindow window, EditorAppOptions options)
+    {
+        (accessibilityOptional, accessibilityStopped) = (options.AccessibilityOptional, false);
+        if (options.WithoutAccessibility) { AccessibilityFailure = "turned off for this window"; return null; }
+        try { return AttachAccessibility(window, options.Title); }
+        catch (Exception e) when (options.AccessibilityOptional && e is not OutOfMemoryException)
+        {
+            AccessibilityFailure = (e.InnerException ?? e).Message;
+            return null;
+        }
     }
 
     private static unsafe AccessKitWindowBridge? AttachAccessibility(GlfwWindow window, string title)
@@ -171,11 +368,19 @@ public static class EditorApp
 
     private static void PublishAccessibility(AccessKitWindowBridge? accessibility, ImGuiIOPtr io, string title)
     {
-        if (accessibility is null) return;
+        if (accessibility is null || accessibilityStopped) return;
         var viewport = ImGui.GetMainViewport();
-        accessibility.Publish(Bed.Editor.ImGui.Ui.Snapshot(0), title,
-            new UiBounds(viewport.Pos.X, viewport.Pos.Y, viewport.Size.X, viewport.Size.Y),
-            io.DisplayFramebufferScale.X, io.DisplayFramebufferScale.Y);
+        try
+        {
+            accessibility.Publish(Bed.Editor.ImGui.Ui.Snapshot(0), title,
+                new UiBounds(viewport.Pos.X, viewport.Pos.Y, viewport.Size.X, viewport.Size.Y),
+                io.DisplayFramebufferScale.X, io.DisplayFramebufferScale.Y);
+        }
+        catch (Exception e) when (accessibilityOptional && e is not OutOfMemoryException)
+        {
+            // A game's window plays on without the screen reader once it fails (Proton), rather than stopping mid-game.
+            (accessibilityStopped, AccessibilityFailure) = (true, e.Message);
+        }
     }
 
     private static void RenderSecondaryWindows(AccessKitPlatformWindows? accessibility, bool openGl, GlfwWindow window)
@@ -192,6 +397,13 @@ public static class EditorApp
         }
     }
 
+    // An entry point of the current OpenGL context, by name; 0 when the driver doesn't have it.
+    private static unsafe nint GlProc(string name)
+    {
+        var bytes = System.Text.Encoding.ASCII.GetBytes(name + "\0");
+        fixed (byte* b = bytes) return (nint)Glfw.PInvoke.GetProcAddress(b);
+    }
+
     private static GlGetProcAddressFunc? glLoader;   // kept rooted: GLAD keeps the pointer (BRUTAL T35)
 
     // The same editor frame drawn with OpenGL 4.1 core, BRUTAL's run-verified recipe 7.21 (GLFW, GLAD, its OpenGlBackend).
@@ -201,19 +413,39 @@ public static class EditorApp
         try
         {
             Glfw.WindowHint(GlfwWindowHint.ClientApi, Glfw.Constants.GLFW_OPENGL_API);
-            Glfw.WindowHint(GlfwWindowHint.ContextVersionMajor, 4);   // the OpenGL backend needs 4.1+ core (BRUTAL T22)
-            Glfw.WindowHint(GlfwWindowHint.ContextVersionMinor, 1);
-            Glfw.WindowHint(GlfwWindowHint.OpenGlProfile, Glfw.Constants.GLFW_OPENGL_CORE_PROFILE);
-            var window = CreateHostWindow(options);
-            if (window.IsNull()) throw new InvalidOperationException("This PC has neither Vulkan nor OpenGL 4.1, so there's nothing to draw with. Updating the graphics driver usually adds one.");
+            // OpenGL 4.1 core first, for BRUTAL's backend (BRUTAL T22). Where there's none (a Raspberry Pi 3's VC4 has 2.1 and no core
+            // profile, 2026-12-06), or BED_OPENGL=2.1 asks for it, a 2.1 compatibility context and BED's own OpenGl2Backend.
+            var gl21 = options.OpenGl21 || RendererChoice.ForcesOpenGl21(Environment.GetEnvironmentVariable(RendererChoice.ForceVariable));
+            GlfwWindow? core = null;
+            if (!gl21)
+            {
+                Glfw.WindowHint(GlfwWindowHint.ContextVersionMajor, 4);
+                Glfw.WindowHint(GlfwWindowHint.ContextVersionMinor, 1);
+                Glfw.WindowHint(GlfwWindowHint.OpenGlProfile, Glfw.Constants.GLFW_OPENGL_CORE_PROFILE);
+                try { core = CreateHostWindow(options); }
+                catch (Exception e) when (e is not OutOfMemoryException) { OpenGlCoreFailure = e.Message; core = null; }
+                if (core is null || core.IsNull()) { gl21 = true; OpenGlCoreFailure ??= "no OpenGL 4.1 core context"; }
+            }
+            if (gl21)
+            {
+                Glfw.WindowHint(GlfwWindowHint.ContextVersionMajor, 2);
+                Glfw.WindowHint(GlfwWindowHint.ContextVersionMinor, 1);
+                Glfw.WindowHint(GlfwWindowHint.OpenGlProfile, Glfw.Constants.GLFW_OPENGL_ANY_PROFILE);
+            }
+            var window = gl21 ? CreateHostWindow(options) : core!;
+            if (window.IsNull()) throw new InvalidOperationException("This PC has neither Vulkan nor OpenGL 2.1, so there's nothing to draw with. Updating the graphics driver usually adds one.");
+            Renderer = gl21 ? "OpenGL 2.1" : "OpenGL";
             try
             {
-                using var accessibility = AttachAccessibility(window, options.Title);
+                using var accessibility = AttachAccessibility(window, options);
                 using var themeNotifications = WindowsThemeNotifications.Attach(window);
                 Glfw.PInvoke.MakeContextCurrent(window);
-                Glfw.PInvoke.SwapInterval(1);
+                var swapInterval = SwapIntervalFor(gl21, Environment.GetEnvironmentVariable("BED_SWAP_INTERVAL"));
+                Glfw.PInvoke.SwapInterval(swapInterval);
                 glLoader = name => Glfw.PInvoke.GetProcAddress(name);
-                if (!Glad.Initialize(glLoader)) throw new InvalidOperationException("OpenGL wouldn't load (GLAD).");
+                // GLAD (generated for 4.6 core) on a 2.1 context loads what 2.1 has, for anyone else's GL calls; BED's 2.1 renderer
+                // loads its own entry points, so a refusal there isn't fatal.
+                if (!Glad.Initialize(glLoader) && !gl21) throw new InvalidOperationException("OpenGL wouldn't load (GLAD).");
                 var context = ImGui.CreateContext();
                 try
                 {
@@ -223,13 +455,25 @@ public static class EditorApp
                     Bed.Editor.ImGui.EditorStyle.Apply();
                     EditorFonts.Load(io.Fonts);   // Windows' interface font, or ImGui's built-in one
                     using var platform = new GlfwBackend(window, GlfwBackend.ClientApi.OpenGL);
-                    var renderer = new OpenGlBackend();
+                    var renderer = gl21 ? null : new OpenGlBackend();
+                    var renderer21 = gl21 ? new OpenGl2Backend(GlProc) : null;
+                    if (renderer21 is not null)
+                    {
+                        GraphicsCard = renderer21.Device;
+                        OpenGlDetails = $"OpenGL {renderer21.Version}; vertex arrays {(renderer21.HasVertexArrays ? "yes" : "no")}, base vertex {(renderer21.HasBaseVertex ? "yes" : "no")}, largest texture {renderer21.MaxTextureSize}, swap interval {swapInterval}";
+                    }
                     using var drops = new WindowDropQueue();
                     if (drop is not null) window.OnDrop += drops.Callback;
                     WindowsFileDialogs? dialogs = null;
                     AccessKitPlatformWindows? secondary = null;
+                    GlRenderThread? drawing = null;
+                    var copy = new FrameCopy();
                     try
                     {
+                        // On GL 2.1 (the Pi 3) the drawing and the swap run on a thread of their own, beside the next frame's work (L-149).
+                        if (renderer21 is not null && GlRenderThread.Wanted(options.PopOutWindows, Environment.GetEnvironmentVariable(GlRenderThread.Variable)))
+                            drawing = new GlRenderThread(window);
+                        RenderThread = drawing is not null;
                         var windowTitle = new WindowTitle(options.Title);
                         configure(io);
                         if (options.PopOutWindows) io.ConfigFlags |= ImGuiConfigFlags.ViewportsEnable;
@@ -240,22 +484,68 @@ public static class EditorApp
                         if (fileDialogs is not null) { dialogs = CreateDialogs(window); fileDialogs(dialogs); }
                         var currentTitle = options.Title;
                         var framebuffer = window.FramebufferSize;
+                        var still = StillFor(options.SkipStillFrames is not null, window);
+                        var drew = true;
                         var frame = new EditorFrame(draw,
                             () => { currentTitle = title?.Invoke() ?? options.Title; if (title is not null) windowTitle.Update(currentTitle, value => window.Title = value); },
                             () => PublishAccessibility(accessibility, io, currentTitle),
                             () => { if (io.WantSaveIniSettings) { layout.SaveCurrent(); io.WantSaveIniSettings = false; } },
                             () => {
+                                // A frame the same as the one on the screen isn't drawn or swapped (StillFrames).
+                                drew = still?.ShouldDraw(ImGui.GetDrawData(), framebuffer, Now, options.SkipStillFrames!()) ?? true;
+                                if (!drew) return;
+                                if (drawing is not null)
+                                {
+                                    var data = ImGui.GetDrawData();
+                                    // ImGui's textures are the main thread's: they're brought up to date with this thread waiting.
+                                    drawing.WaitIdle();
+                                    if (OpenGl2Backend.TexturesWaiting(data) || renderer21!.DeletesWaiting) drawing.Invoke(() => renderer21!.UpdateTextures(data));
+                                    copy.Capture(data);
+                                    Timings.Count(copy.Drawn);
+                                    var size = framebuffer;
+                                    drawing.Post(() =>
+                                    {
+                                        using (Timings.RenderOnly())
+                                        {
+                                            renderer21!.Clear(size.X, size.Y, 0.12f, 0.13f, 0.16f);
+                                            renderer21.RenderCopy(copy);
+                                            // One frame in 60 waits for the chip, for its own time (L-219), here on the thread that drew it.
+                                            if (Timings.SampleGpuNow())
+                                            {
+                                                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                                                renderer21.Finish();
+                                                Timings.GpuSampled(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                                            }
+                                        }
+                                        using (Timings.Swap()) Glfw.PInvoke.SwapBuffers(window);
+                                    });
+                                    return;
+                                }
+                                using var timed = Timings.Render();
+                                if (renderer21 is not null)
+                                {
+                                    renderer21.Clear(framebuffer.X, framebuffer.Y, 0.12f, 0.13f, 0.16f);
+                                    renderer21.RenderDrawData(ImGui.GetDrawData());
+                                    if (Timings.SampleGpuNow())
+                                    {
+                                        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                                        renderer21.Finish();
+                                        Timings.GpuSampled(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                                    }
+                                    return;
+                                }
                                 OpenGl.Native.glViewport(0, 0, framebuffer.X, framebuffer.Y);
                                 OpenGl.Native.glClearColor(0.12f, 0.13f, 0.16f, 1f);
                                 OpenGl.Native.glClear(OpenGl.GL_COLOR_BUFFER_BIT);
-                                renderer.RenderDrawData(ImGui.GetDrawData());
+                                renderer!.RenderDrawData(ImGui.GetDrawData());
                             },
                             () => RenderSecondaryWindows(secondary, true, window));
                         ProblemReportHost.Capture=WindowsReportPicture.Capture;
                         window.Visible = true;
+                        var pace = Pacer(options, window);
                         while (true)
                         {
-                            Glfw.PollEvents();
+                            pace.BeforeEvents();   // polls, or sleeps while the app has nothing to draw
                             DeliverDrops(drops, drop);
                             if (ShellClose.Decide(window.ShouldClose, () => window.ShouldClose = false, close)) { layout.SaveCurrent(); break; }
                             framebuffer = window.FramebufferSize;
@@ -264,15 +554,17 @@ public static class EditorApp
                             accessibility?.DrainRequests();
                             secondary?.DrainRequests();
                             dpi.Apply(window.ContentScale.Y);
-                            renderer.NewFrame();
+                            renderer?.NewFrame();
                             platform.NewFrame();
                             frame.Run();
-                            Glfw.PInvoke.SwapBuffers(window);
+                            // Not swapped, the vsync wait doesn't come either: wait out a frame's time on the events instead.
+                            if (drew && drawing is null) using (Timings.Swap()) Glfw.PInvoke.SwapBuffers(window);
+                            else if (!drew) Glfw.WaitEventsTimeout(StillFrameWait);
                         }
                     }
                     finally
                     {
-                        try { if (drop is not null) window.OnDrop -= drops.Callback; fileDialogs?.Invoke(null); }
+                        try { drawing?.Dispose(); if (drop is not null) window.OnDrop -= drops.Callback; fileDialogs?.Invoke(null); }
                         finally
                         {
                             try { dialogs?.Dispose(); }
@@ -283,7 +575,8 @@ public static class EditorApp
                                 {
                                     // Secondary destruction may have selected another GL context.
                                     Glfw.PInvoke.MakeContextCurrent(window);
-                                    renderer.Dispose();
+                                    renderer?.Dispose();
+                                    renderer21?.Dispose();
                                 }
                             }
                         }
@@ -298,7 +591,7 @@ public static class EditorApp
     }
 
     // ImGui's context and backends live inside the renderer's lifetime and are freed before it.
-    private static void Loop(GlfwWindow window, WindowRenderer renderer, Action<ImGuiIOPtr> configure, Action draw, Action<IFileDialogs?>? fileDialogs, Func<bool, bool>? close, Func<string>? title, string initialTitle, AccessKitWindowBridge? accessibility, Action<WindowDrop, UiSnapshot>? drop, string? layoutPath, bool popOutWindows = true)
+    private static void Loop(GlfwWindow window, WindowRenderer renderer, Action<ImGuiIOPtr> configure, Action draw, Action<IFileDialogs?>? fileDialogs, Func<bool, bool>? close, Func<string>? title, string initialTitle, AccessKitWindowBridge? accessibility, Action<WindowDrop, UiSnapshot>? drop, string? layoutPath, bool popOutWindows, FramePacer pace, Func<bool>? skipStill)
     {
         using var themeNotifications = WindowsThemeNotifications.Attach(window);
         var context = ImGui.CreateContext();
@@ -337,17 +630,24 @@ public static class EditorApp
                 var dpi = new DpiScale {TextScaleReader=WindowsTextScale.Read};
                 if (fileDialogs is not null) { dialogs = CreateDialogs(window); fileDialogs(dialogs); }
                 var currentTitle = initialTitle;
+                var still = StillFor(skipStill is not null, window);
+                var drew = true;
                 var frame = new EditorFrame(draw,
                     () => { scenePresentation.CompleteFrame(); currentTitle = title?.Invoke() ?? initialTitle; if (title is not null) windowTitle.Update(currentTitle, value => window.Title = value); },
                     () => PublishAccessibility(accessibility, io, currentTitle),
                     () => { if (io.WantSaveIniSettings) { layout.SaveCurrent(); io.WantSaveIniSettings = false; } },
-                    () => renderer.Draw(cb => vulkan.RenderDrawData(ImGui.GetDrawData(), cb)),
+                    () =>
+                    {
+                        // A frame the same as the one on the screen isn't acquired, drawn or presented (StillFrames).
+                        drew = still?.ShouldDraw(ImGui.GetDrawData(), window.FramebufferSize, Now, skipStill!()) ?? true;
+                        if (drew) { using var timed = Timings.Render(); renderer.Draw(cb => vulkan.RenderDrawData(ImGui.GetDrawData(), cb)); }
+                    },
                     () => RenderSecondaryWindows(secondary, false, window));
                 ProblemReportHost.Capture=WindowsReportPicture.Capture;
                 window.Visible = true;
                 while (true)
                 {
-                    Glfw.PollEvents();
+                    pace.BeforeEvents();   // polls, or sleeps while the app has nothing to draw
                     DeliverDrops(drops, drop);
                     if (ShellClose.Decide(window.ShouldClose, () => window.ShouldClose = false, close)) { layout.SaveCurrent(); break; }
                     if (renderer.Minimised)
@@ -364,6 +664,7 @@ public static class EditorApp
                     platform.NewFrame();
                     vulkan.NewFrame();
                     frame.Run();
+                    if (!drew) Glfw.WaitEventsTimeout(StillFrameWait);   // no present, so no vsync wait: a frame's time on the events
                 }
             }
             finally

@@ -46,7 +46,23 @@ public interface IAccessKitTreeApi
     void PushNode(nint update, ulong id, nint node);
 }
 
-/// <summary>Windows x64 P/Invoke implementation. Constructing it does not load a DLL; native methods require the owning thread. Nothing attaches to a window here.</summary>
+/// <summary>Where the packaged accesskit.dll is: beside the program unless the host names another folder (a game that keeps its files
+/// in a subfolder beside a single-file program). Loading it from there first means the DllImports by name find the loaded copy.</summary>
+public static class AccessKitLibrary
+{
+    /// <summary>The folder holding accesskit.dll; set before the first window opens.</summary>
+    public static string Folder { get; set; } = AppContext.BaseDirectory;
+
+    /// <summary>Loads the DLL from <see cref="Folder"/>, or throws <see cref="DllNotFoundException"/> when it isn't there.</summary>
+    public static void Load()
+    {
+        var path = Path.Combine(Folder, "accesskit.dll");
+        if (!File.Exists(path) || !NativeLibrary.TryLoad(path, out _))
+            throw new DllNotFoundException($"The packaged accesskit.dll must be in {Folder}.");
+    }
+}
+
+/// <summary>Windows x64 P/Invoke implementation. Constructing it loads the DLL from <see cref="AccessKitLibrary.Folder"/>; native methods require the owning thread. Nothing attaches to a window here.</summary>
 public sealed class AccessKitNativeTreeApi : IAccessKitTreeApi
 {
     private readonly int owner = Environment.CurrentManagedThreadId;
@@ -55,8 +71,7 @@ public sealed class AccessKitNativeTreeApi : IAccessKitTreeApi
     {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             throw new PlatformNotSupportedException("AccessKit C 0.23.2 is packaged only for Windows x64.");
-        if (!File.Exists(Path.Combine(AppContext.BaseDirectory, "accesskit.dll")))
-            throw new DllNotFoundException("The packaged accesskit.dll must be beside the BED host.");
+        AccessKitLibrary.Load();
     }
     private void CheckThread()
     {

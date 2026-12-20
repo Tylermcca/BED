@@ -2,6 +2,7 @@ using Bed.Data;
 using Gum.Bundle;
 using Gum.DataTypes;
 using Gum.DataTypes.Behaviors;
+using Gum.DataTypes.Variables;
 using Gum.Expressions;
 using Gum.Managers;
 using Gum.ProjectServices;
@@ -107,6 +108,10 @@ public static class GumDependencyCheck
     /// <paramref name="gum"/> as Gum's current project.</summary>
     public static CheckFinding? ScreenLoop(GumProjectSave gum, string folder, string screen)
     {
+        // Gum's checker looks at everything (files on disk, fonts, expressions) and took 300 ms for a big screen on a fast PC,
+        // seconds on a Raspberry Pi, each time a screen was first shown. A loop can't be there without one in the plain graph
+        // below, so only a screen whose graph has one is given to Gum's checker, for its words (or to find it was nothing).
+        if (!MayLoop(gum, screen)) return null;
         var checker = new HeadlessErrorChecker(new DefaultTypeResolver());
         var words = new GumWords(gum, folder, screen);
         foreach (var element in ScreenElements(gum, screen))
@@ -118,6 +123,86 @@ public static class GumDependencyCheck
                 return words.Finding(loop, GumCatalog.ElementFile(folder, gum, element.Name) ?? folder);
         }
         return null;
+    }
+
+    /// <summary>Whether what <paramref name="screen"/> uses might have one of Gum's loops: false only when it surely has none.
+    /// It looks wider than Gum does, never narrower: an element leads to its base type and to the type of each part it holds
+    /// (names matched ignoring case), so a loop there covers elements based on (GUM0014) or holding (GUM0018) each other. Within each element reached, a part leads to the part its Parent value names, in any
+    /// state of the element or of the elements it's based on (GUM0024).</summary>
+    internal static bool MayLoop(GumProjectSave gum, string screen)
+    {
+        var elements = new Dictionary<string, ElementSave>(StringComparer.OrdinalIgnoreCase);
+        foreach (var element in gum.AllElements)
+            if (element?.Name is { Length: > 0 } name) elements.TryAdd(name, element);
+        if (!elements.TryGetValue(screen, out var root)) return false;
+
+        static IEnumerable<StateSave> States(ElementSave element) =>
+            (element.States ?? []).Concat((element.Categories ?? []).SelectMany(c => c.States ?? []));
+        IEnumerable<ElementSave> Next(ElementSave element)
+        {
+            if (element.BaseType is { Length: > 0 } baseType && elements.TryGetValue(baseType, out var based)) yield return based;
+            foreach (var instance in element.Instances ?? [])
+                if (instance?.BaseType is { Length: > 0 } type && elements.TryGetValue(type, out var held)) yield return held;
+        }
+
+        // Depth first from the screen: a loop is an element met again while it's still being walked.
+        var walking = new HashSet<ElementSave>(ReferenceEqualityComparer.Instance);
+        var done = new HashSet<ElementSave>(ReferenceEqualityComparer.Instance);
+        var stack = new Stack<(ElementSave Element, IEnumerator<ElementSave> Next)>();
+        walking.Add(root);
+        stack.Push((root, Next(root).GetEnumerator()));
+        while (stack.Count > 0)
+        {
+            var (element, next) = stack.Peek();
+            if (next.MoveNext())
+            {
+                var to = next.Current;
+                if (walking.Contains(to)) return true;
+                if (done.Contains(to)) continue;
+                walking.Add(to);
+                stack.Push((to, Next(to).GetEnumerator()));
+                continue;
+            }
+            stack.Pop();
+            walking.Remove(element);
+            done.Add(element);
+            if (ParentsMayLoop(element)) return true;
+        }
+        return false;
+
+        bool ParentsMayLoop(ElementSave element)
+        {
+            // Each part's parents, from the element's own states and those of the elements it's based on (a few levels at most).
+            var parents = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var seen = new HashSet<ElementSave>(ReferenceEqualityComparer.Instance);
+            for (var at = element; at is not null && seen.Add(at); at = at.BaseType is { Length: > 0 } b && elements.TryGetValue(b, out var e) ? e : null)
+                foreach (var state in States(at))
+                    foreach (var variable in state.Variables ?? [])
+                    {
+                        if (variable?.Name is not { } name || !name.EndsWith(".Parent", StringComparison.OrdinalIgnoreCase)
+                            || variable.Value is not string { Length: > 0 } parent) continue;
+                        var part = name[..^".Parent".Length];
+                        var dot = parent.IndexOf('.');
+                        var into = dot < 0 ? parent : parent[..dot];
+                        if (!parents.TryGetValue(part, out var set)) parents[part] = set = new(StringComparer.OrdinalIgnoreCase);
+                        set.Add(into);
+                    }
+            if (parents.Count == 0) return false;
+            var open = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var closed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool Visit(string part)
+            {
+                if (closed.Contains(part)) return false;
+                if (!open.Add(part)) return true;
+                if (parents.TryGetValue(part, out var ups))
+                    foreach (var up in ups)
+                        if (Visit(up)) return true;
+                open.Remove(part);
+                closed.Add(part);
+                return false;
+            }
+            return parents.Keys.ToList().Any(Visit);
+        }
     }
 
     /// <summary>The screens, components and behaviours <paramref name="name"/> uses, by Gum's reachability from that screen

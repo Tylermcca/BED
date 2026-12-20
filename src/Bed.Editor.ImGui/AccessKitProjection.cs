@@ -202,7 +202,7 @@ public sealed class AccessKitProjection
     private static UiActions Supported(UiRole role) => role switch
     {
         UiRole.Button or UiRole.Link or UiRole.MenuItem => UiActions.Focus | UiActions.Invoke,
-        UiRole.Combo => UiActions.Focus,
+        UiRole.Combo or UiRole.Text => UiActions.Focus,
         UiRole.ListItem => UiActions.Focus | UiActions.Select,
         UiRole.Checkbox => UiActions.Focus | UiActions.Toggle,
         UiRole.TextField => UiActions.Focus | UiActions.SetValue,

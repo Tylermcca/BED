@@ -14,6 +14,7 @@ public sealed partial class DataWorkspace
         public required Func<string?> Unavailable;
     }
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<EditorModel<Scene>, SceneAssetsBinding> sceneAssetBindings = new();
+    private SpritePreview? animation;
     private ProjectAssetCatalog? ownedProjectAssets;
     internal void BindProjectAssets(ProjectAssetCatalog assets)
     {
@@ -21,6 +22,19 @@ public sealed partial class DataWorkspace
         ownedProjectAssets?.Dispose();
         ownedProjectAssets = assets;
         sceneAssetPicker!.AudioPreview = assets.AudioPreview;
+        if (assets.SpriteDefinitions.Count > 0)
+        {
+            var preview = new SpritePreview(assets);
+            if (preview.HasAnimation && !Project.ReadOnly && assets.SpriteWriters.Count>0)
+            {
+                animation = preview;
+                ProjectPanels.Add(() => new Panel("project.timeline","Animation editor",preview.Edit,
+                    OpenAtStart:true,Width:780,Height:550,Side:PanelSide.Centre));
+            }
+            sceneAssetPicker.SpritePlayer = new SpritePreview(assets,loadFirst:false);
+            ProjectPanels.Add(() => new Panel("project.sprites","Sprite animation",preview.Draw,
+                OpenAtStart:preview.HasAnimation,Width:420,Height:540,Side:PanelSide.Right));
+        }
     }
     // Called when the project closes or another replaces it: its assets, and the Gum screen picture (Gum, its watcher).
     internal void ReleaseProjectAssets() { ownedProjectAssets?.Dispose(); ownedProjectAssets = null; ReleaseGum(); }

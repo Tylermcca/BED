@@ -3,7 +3,7 @@ namespace Bed.Editor.ImGui;
 public sealed partial class DataWorkspace
 {
     internal Action? RecentProjectsMenu {get;set;}
-    internal int TransitionDraftCount=>Project.Dirty.Count+Project.Files.Count(f=>Documents.TryGetOpenScene(f.Name,out var scene)&&scene!.Session.Dirty||Documents.TryGetOpenScene2(f.Name,out var v2)&&v2!.Session.Dirty);
+    internal int TransitionDraftCount=>(animation?.Dirty==true?1:0)+Project.Dirty.Count+Project.Files.Count(f=>Documents.TryGetOpenScene(f.Name,out var scene)&&scene!.Session.Dirty||Documents.TryGetOpenScene2(f.Name,out var v2)&&v2!.Session.Dirty);
     internal bool SaveTransitionDrafts()
     {
         if(Project.Judging){Said="A save check is still running. Wait for it before changing projects.";return false;}
@@ -14,6 +14,12 @@ public sealed partial class DataWorkspace
     internal IReadOnlyList<TransitionDraft> TransitionDrafts()
     {
         var drafts=new List<TransitionDraft>();
+        if(animation is {Dirty:true} player)
+        {
+            var revision=player.Revision;
+            drafts.Add(new("Sprite clips",player,revision,()=>animation==player&&player.Revision==revision,
+                ()=>player.Dirty,()=>player.Revision==revision && player.SaveClips()));
+        }
         foreach(var file in Project.Files)
         {
             if(file.Session is {} session&&file.Dirty)

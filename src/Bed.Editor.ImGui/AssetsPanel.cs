@@ -18,6 +18,7 @@ public sealed class AssetsPanel(AssetBrowser browser, Action<AssetEntry>? dragSo
     private string modelWhy = "";
     private bool problemsOnly;
     internal IAssetAudioPreview? AudioPreview { get; set; }
+    internal SpritePreview? SpritePlayer { get; set; }
     private AssetCatalog.Lease? soundLease;
 
     // Only the workspace's admitted catalog supplies pixels; browser paths never do.
@@ -57,6 +58,7 @@ public sealed class AssetsPanel(AssetBrowser browser, Action<AssetEntry>? dragSo
         }
         if (Selected is { } current)
         {
+            SpritePlayer?.DrawSelected(current);
             Ui.TextWrapped($"Path: {current.RelativePath}");
             Ui.TextWrapped($"ID: {current.Guid}");
             Ui.TextWrapped($"Importer: {current.Importer}");

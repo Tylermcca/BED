@@ -13,6 +13,7 @@ using SkiaSharp;
 using ToolsUtilities;
 using GumService = Gum.GumService;
 using HotReloadResult = Gum.HotReloadResult;
+using GumServiceSkiaExtensions = Gum.GumServiceSkiaExtensions;
 
 namespace Bed.Editor.Gum;
 
@@ -50,8 +51,21 @@ public sealed class GumScreenPicture : IDisposable
     /// <summary>The size used when the project gives none.</summary>
     public const int FallbackWidth = 800, FallbackHeight = 600;
 
+    /// <summary>Whether pictures loaded from now on watch the project's folder and follow saves made in Gum (Gum's EnableHotReload). On
+    /// for the editor, as always; a game's player build turns it off, since nobody saves in Gum there and the watch costs a check every
+    /// second on a small computer (a game on a Raspberry Pi, L-137).</summary>
+    public static bool WatchSaves { get; set; } = true;
+
     private static GumProjectSave? serviceProject;
     private static GumScreenPicture? owner;   // the picture whose screen is in GumService.Default; guarded by GumLibrary's lock
+    // The project left loaded by an owner disposed in good order (KeepProjectLoaded), and the Gum use that left it: the next picture of the
+    // same project switches in as if from that owner instead of loading the project again, while Gum still holds that very project (L-172:
+    // a Raspberry Pi spent 8 s loading it after a game freed its pages). Guarded by GumLibrary's lock.
+    private static (string Project, long At)? orphaned;
+
+    /// <summary>Whether disposing the picture that owns Gum leaves its project loaded for the next picture of the same project (which then
+    /// switches in quickly) rather than taking Gum down. Off by default: Gum is free again once its pictures are gone.</summary>
+    public static bool KeepProjectLoaded { get; set; }
     private (int Width, int Height)? fixedSize;
     private float zoom = 1;
     private SKSurface? surface;
@@ -168,7 +182,11 @@ public sealed class GumScreenPicture : IDisposable
         {
             // Other Gum callers or an unpatchable save still need a full restart. A known picture of the same clean
             // project can instead switch screens while retaining the initialized service and its watcher.
-            if (!ReferenceEquals(owner, this) || GumLibrary.Uses != lastUse + 1 || reloadAfterChange)
+            // With KeepProjectLoaded, Gum's owner drawn again after other Gum calls carries on, while Gum still holds its project.
+            var stillMine = KeepProjectLoaded && ReferenceEquals(owner, this) && !reloadAfterChange && Drawn && Problem.Length == 0
+                && GumService.Default.IsInitialized && serviceProject is not null && ReferenceEquals(ObjectFinder.Self.GumProjectSave, serviceProject);
+            if (stillMine) { if (resizeAfterChange) Relayout(); }
+            else if (!ReferenceEquals(owner, this) || GumLibrary.Uses != lastUse + 1 || reloadAfterChange)
             { if (!TrySwitch()) Load(); }
             else if (resizeAfterChange) Relayout();
             lastUse = GumLibrary.Uses;
@@ -201,8 +219,12 @@ public sealed class GumScreenPicture : IDisposable
         }
     }
 
+    /// <summary>How many times a picture has loaded its project from the start, for tests.</summary>
+    internal static int FullLoads { get; private set; }
+
     private void Load()
     {
+        FullLoads++;
         Drawn = false; shown = null; reloadAfterChange = resizeAfterChange = false; Looks = []; GumError = null; Problem = "";
         var name = Path.GetFileNameWithoutExtension(ProjectFile);
         var service = GumService.Default;
@@ -241,7 +263,7 @@ public sealed class GumScreenPicture : IDisposable
         }
         // Gum's own zoom: the screen lays itself out in the picture's size divided by the zoom, then is drawn that much bigger.
         // Set on every load: taking Gum down doesn't clear it, so a picture at another zoom would otherwise keep it.
-        Guard(() => service.EnableExpandToWindow(zoom), "");
+        Guard(() => GumServiceSkiaExtensions.EnableExpandToWindow(service, zoom), "");
         missing = service.LastLoadResult?.MissingFiles.Select(f => GumCatalog.Relative(folder, f)).ToList() ?? missing;
         // Linked values written as sums: Gum's own expression reader, turned on after Initialize as Gum asks (taking Gum down
         // clears it, so every load turns it on again). BORROWED: Gum.Expressions, as gumcli does.
@@ -251,10 +273,10 @@ public sealed class GumScreenPicture : IDisposable
         // Gum's own watcher (with its own short pause after a save) notices saved files, and its Update applies them. It
         // starts before the screen is looked for, so a screen whose file comes back is noticed too. A folder BED can't
         // watch costs only the live updates.
-        var watching = Guard(() =>
+        var watching = !WatchSaves || Guard(() =>
         {
             service.HotReloadFinished += Reloaded;
-            service.EnableHotReload(ProjectFile);
+            GumServiceSkiaExtensions.EnableHotReload(service, ProjectFile);
         }, "");
 
         var gumProject = ObjectFinder.Self.GumProjectSave!;
@@ -299,9 +321,17 @@ public sealed class GumScreenPicture : IDisposable
         var previous = owner; var service = GumService.Default;
         // Never shown yet, at a size of its own: it can join as well as a picture that was drawn before.
         var fresh = !Drawn && shown is null && surface is null && fixedSize is not null;
-        if (previous is null || ReferenceEquals(previous, this) || previous.lastUse != GumLibrary.Uses - 1
-            || previous.ProjectFile != ProjectFile || !previous.Drawn || !Drawn && !fresh || previous.reloadAfterChange || reloadAfterChange
-            || previous.Problem.Length != 0 || Problem.Length != 0 || !service.IsInitialized
+        // Or the owner was disposed in the use just before, leaving this project loaded (orphaned).
+        // Calls in between that only read or set values on other pictures leave Gum as it was; anything that loaded or took Gum down
+        // replaced or cleared its project (checked below, as for any switch) or the orphan.
+        var afterOrphan = previous is null && orphaned is { } left && left.Project == ProjectFile;
+        // With KeepProjectLoaded, an owner of this project used a while ago will do as well (L-174: on a Raspberry Pi the owner was a page
+        // made ahead on another thread, and the table's words' screen loaded the whole project again, 7.4 s): whatever happened since,
+        // Gum must still hold that very project (checked below).
+        var stale = KeepProjectLoaded && previous is not null && !ReferenceEquals(previous, this);
+        if (!afterOrphan && (previous is null || ReferenceEquals(previous, this) || previous.lastUse != GumLibrary.Uses - 1 && !stale
+            || previous.ProjectFile != ProjectFile || !previous.Drawn || previous.reloadAfterChange || previous.Problem.Length != 0)) return false;
+        if (!Drawn && !fresh || reloadAfterChange || Problem.Length != 0 || !service.IsInitialized
             || serviceProject is not { } project || !ReferenceEquals(ObjectFinder.Self.GumProjectSave, project)) return false;
         var folder = Path.GetDirectoryName(ProjectFile)!;
         var file = GumCatalog.ElementFile(folder, project, screen!);
@@ -314,8 +344,12 @@ public sealed class GumScreenPicture : IDisposable
         if (look is not null && !looks.Contains(look)) return false;
         if (!Guard(() =>
         {
-            previous.shown?.RemoveFromRoot();
-            service.HotReloadFinished -= previous.Reloaded;
+            if (previous is not null)
+            {
+                previous.shown?.RemoveFromRoot();
+                service.HotReloadFinished -= previous.Reloaded;
+            }
+            orphaned = null;
             owner = this;
             service.HotReloadFinished += Reloaded;
             var kept = keep ? shown : null;
@@ -457,7 +491,7 @@ public sealed class GumScreenPicture : IDisposable
                 Width = width; Height = height; pixels = new byte[width * height * 4];
             }
             service.SystemManagers.Canvas = surface.Canvas;
-            service.EnableExpandToWindow(zoom);
+            GumServiceSkiaExtensions.EnableExpandToWindow(service, zoom);
             service.HandleResize(width, height);
             resizeAfterChange = false;
         }, $"Gum couldn't resize the screen {screen}. Open it in Gum to check its layout."))
@@ -507,6 +541,7 @@ public sealed class GumScreenPicture : IDisposable
             ObjectFinder.Self.GumProjectSave = null;
             serviceProject = null;
             owner = null;
+            orphaned = null;
         }
     }
 
@@ -517,7 +552,18 @@ public sealed class GumScreenPicture : IDisposable
         disposed = true;
         GumLibrary.Run(() =>
         {
-            if (ReferenceEquals(owner, this)) Quietly(() => Guard(() => Release(GumService.Default), ""));
+            if (ReferenceEquals(owner, this))
+            {
+                var service = GumService.Default;
+                if (KeepProjectLoaded && Drawn && !reloadAfterChange && Problem.Length == 0 && service.IsInitialized && serviceProject is not null
+                    && ReferenceEquals(ObjectFinder.Self.GumProjectSave, serviceProject))
+                {
+                    // Its screen comes out; the service and its project stay for the next picture of this project.
+                    if (!Guard(() => { shown?.RemoveFromRoot(); service.HotReloadFinished -= Reloaded; }, "")) Quietly(() => Guard(() => Release(service), ""));
+                    else { shown = null; owner = null; orphaned = (ProjectFile, GumLibrary.Uses); }
+                }
+                else Quietly(() => Guard(() => Release(service), ""));
+            }
             return 0;
         });
         surface?.Dispose();

@@ -494,6 +494,11 @@ public sealed partial class DataWorkspace : IDisposable
     {
         if(scene2WorkspaceClosed||Scene2OwnerCurrent?.Invoke(this)==false){Said="This workspace is no longer current.";return false;}
         if(pendingMixedSave is not null){Said="The save group is being checked; it saves itself when the checks pass.";return false;}
+        if(animation is {Dirty:true} player)
+        {
+            if(TransitionDraftCount>1){Said="Save clips in Animation editor before saving other files together.";return false;}
+            var saved=player.SaveClips(); Said=player.Message; return saved;
+        }
         if(BackgroundSaves&&Project.SaveCheck is not null&&Documents.HasSceneBindings&&Project.Dirty.Count>0)
         {
             if(pendingSaves.Count>0){Said="Wait for the current checked save before saving the group.";return false;}

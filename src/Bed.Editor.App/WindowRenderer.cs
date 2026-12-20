@@ -63,6 +63,9 @@ internal sealed unsafe class WindowRenderer : IDisposable
     /// <summary>The name of the GPU in use.</summary>
     public string DeviceName { get; }
 
+    /// <summary>Whether the device draws in software (a Vulkan device of type CPU, such as llvmpipe).</summary>
+    public bool Software { get; }
+
     /// <summary>Sets up Vulkan for <paramref name="window"/>, with the validation layers when <paramref name="validation"/>
     /// is set and they're installed.</summary>
     public WindowRenderer(GlfwWindow window, bool validation)
@@ -108,6 +111,7 @@ internal sealed unsafe class WindowRenderer : IDisposable
         // A Vulkan 1.3 device that can draw and present to this window; a discrete GPU if there is one.
         PhysicalDevice? chosen = null;
         var family = -1;
+        var usable = new List<VkPhysicalDeviceType>();
         foreach (var candidate in instance.PhysicalDevices)
         {
             var properties = candidate.GetProperties();
@@ -121,13 +125,24 @@ internal sealed unsafe class WindowRenderer : IDisposable
                 if (families[i].QueueFlags.HasFlag(VkQueueFlags.GraphicsBit) && candidate.GetSurfaceSupportKHR(i, surface))
                     found = i;
             if (found < 0) continue;
+            usable.Add(properties.DeviceType);
             if (chosen is null || properties.DeviceType == VkPhysicalDeviceType.DiscreteGpu)
                 (chosen, family) = (candidate, found);
             if (properties.DeviceType == VkPhysicalDeviceType.DiscreteGpu) break;
         }
+        if (chosen is not null && RendererChoice.PreferOpenGl(usable, OperatingSystem.IsWindows()))
+        {
+            var softwareProperties = chosen.GetProperties();
+            var software = Utf8.GetString(softwareProperties.DeviceName);
+            instance.DestroySurfaceKHR(surface, null);
+            if (messenger.IsNotNull()) instance.DestroyDebugUtilsMessengerEXT(messenger, null);
+            instance.Dispose();
+            throw new SoftwareVulkanException(software);
+        }
         physical = chosen ?? throw new InvalidOperationException("No Vulkan 1.3 GPU that can present to this window.");
         var chosenProperties = physical.GetProperties();
         DeviceName = Utf8.GetString(chosenProperties.DeviceName);
+        Software = chosenProperties.DeviceType == VkPhysicalDeviceType.Cpu;   // Mesa's llvmpipe: every pixel drawn by the CPU
 
         var deviceExtensions = new HashSet<string>();
         VulkanHelpers.AddSwapchainExtensions(deviceExtensions);

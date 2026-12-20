@@ -6,9 +6,16 @@ BED edits a game's data, its 2D and 3D levels and its Gum screens, checks every 
 
 It's made for games written in C# with [BRUTAL](https://github.com/ahwootech/BRUTAL), a free toolkit for making games. Its settings editor also works on any game's settings files (JSON).
 
-**[Download BED 0.5.1](../../releases/latest)** (Windows) · **[Start here](docs/guide/start_here.md)** (ten minutes, no programming) · **[What's changed](CHANGELOG.md)**
+**[Download BED 0.6.0](../../releases/latest)** (Windows) · **[Start here](docs/guide/start_here.md)** (ten minutes, no programming) · **[What's changed](CHANGELOG.md)**
 
-## New in 0.5: start a game, and see inside it while it runs
+## New in 0.6: sprite animation
+
+- **Watch your sprites move:** the **Sprite animation** panel plays a sprite's clips. Change the speed, pause, step a frame at a time, zoom in and flip it.
+- **Change an animation on its timeline:** the **Animation editor** sets which picture each frame shows and for how long. Every change can be undone, and BED asks before throwing away edits you haven't saved.
+- **A Made with BED screen** your game can show when it starts.
+- **Lighter on small and older computers:** games can rest when nothing moves, and they run on older graphics chips, down to the Raspberry Pi 3's.
+
+### From 0.5: start a game, and see inside it while it runs
 
 - **Start a game in one step:** **File > New game** makes a small game you can play straight away, with Gum screens, settings and C# code. The [first-game guide](docs/guide/first_game_with_ai.md) walks you through changing it.
 - **Work with your own AI app:** **Help > Connect an AI app** connects Claude, Codex or Cursor to your project after showing you the change.

@@ -1,6 +1,9 @@
 using Bed;
 using Bed.Data;
 using Bed.Editor.Gum;
+using Gum.DataTypes;
+using Gum.DataTypes.Variables;
+using Gum.ProjectServices;
 using Xunit;
 
 namespace Bed.Tests;
@@ -270,5 +273,60 @@ public sealed class GumDependencyTests
             foreach (var word in banned) Assert.DoesNotContain(word, finding.Problem.Message + " " + finding.Next, StringComparison.OrdinalIgnoreCase);
             if (finding.Code is not null) Assert.Matches("^GUM00[0-9][0-9]$", finding.Code);
         }
+    }
+
+    // The plain graph ScreenLoop checks before Gum's checker (L-140: Gum's checker took 300 ms a big screen, seconds on a Raspberry
+    // Pi): it may say a loop is possible where there's none, but never misses one Gum would find.
+    private static GumProjectSave Made(params ElementSave[] elements)
+    {
+        var gum = new GumProjectSave();
+        foreach (var element in elements)
+            if (element is ScreenSave screen) gum.Screens.Add(screen); else if (element is ComponentSave component) gum.Components.Add(component);
+        return gum;
+    }
+
+    private static T Element<T>(string name, string? baseType, (string Name, string Type)[] parts, params (string Name, object Value)[] values) where T : ElementSave, new()
+    {
+        var element = new T { Name = name, BaseType = baseType };
+        foreach (var (part, type) in parts) element.Instances.Add(new InstanceSave { Name = part, BaseType = type });
+        var state = new StateSave { Name = "Default", ParentContainer = element };
+        foreach (var (variable, value) in values) state.Variables.Add(new VariableSave { Name = variable, Value = value, SetsValue = true });
+        element.States.Add(state);
+        return element;
+    }
+
+    [Fact]
+    public void A_screen_whose_parts_hold_no_loop_needs_no_check_by_Gum_even_where_a_label_says_a_components_name()
+    {
+        var gum = Made(Element<ScreenSave>("Menu", null, [("Go", "Button"), ("Row", "Container")], ("Go.Parent", "Row"), ("Go.Label.Text", "Button")),
+            Element<ComponentSave>("Button", "Container", [("Label", "Text")], ("Label.Text", "Button")));
+        Assert.False(GumDependencyCheck.MayLoop(gum, "Menu"));
+        Assert.False(GumDependencyCheck.MayLoop(gum, "Nowhere"));
+    }
+
+    [Fact]
+    public void Elements_based_on_or_holding_each_other_may_loop_only_for_a_screen_that_reaches_them()
+    {
+        var based = Made(Element<ScreenSave>("Looped", null, [("A", "CycleA")]), Element<ScreenSave>("Plain", null, []),
+            Element<ComponentSave>("CycleA", "CycleB", []), Element<ComponentSave>("CycleB", "CycleA", []));
+        Assert.True(GumDependencyCheck.MayLoop(based, "Looped"));
+        Assert.False(GumDependencyCheck.MayLoop(based, "Plain"));
+        var holding = Made(Element<ScreenSave>("Looped", null, [("A", "loopa")]),
+            Element<ComponentSave>("LoopA", "Container", [("B", "LoopB")]), Element<ComponentSave>("LoopB", "Container", [("A", "LoopA")]));
+        Assert.True(GumDependencyCheck.MayLoop(holding, "Looped"));
+        Assert.True(GumDependencyCheck.MayLoop(Made(Element<ScreenSave>("Self", null, [("Me", "Self")])), "Self"));
+    }
+
+    [Fact]
+    public void Parts_placed_inside_each_other_may_loop_as_Gums_checker_finds_and_so_may_a_base_screens()
+    {
+        var screen = Element<ScreenSave>("Placed", null, [("A", "Container"), ("B", "Container"), ("C", "Container")],
+            ("A.Parent", "B"), ("B.Parent", "C.InnerPanel"), ("C.Parent", "A"));
+        var gum = Made(screen);
+        Assert.True(GumDependencyCheck.MayLoop(gum, "Placed"));
+        Assert.Contains(new HeadlessErrorChecker(new DefaultTypeResolver()).GetErrorsFor(screen, gum), e => e.Code == "GUM0024");
+        var inherited = Made(Element<ScreenSave>("Child", "Base", [], ("B.Parent", "A")), Element<ScreenSave>("Base", null, [("A", "Container"), ("B", "Container")], ("A.Parent", "B")));
+        Assert.True(GumDependencyCheck.MayLoop(inherited, "Child"));
+        Assert.False(GumDependencyCheck.MayLoop(Made(Element<ScreenSave>("Tree", null, [("A", "Container"), ("B", "Container")], ("A.Parent", "B"))), "Tree"));
     }
 }

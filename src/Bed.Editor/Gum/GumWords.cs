@@ -202,6 +202,13 @@ internal sealed class GumWords(GumProjectSave project, string folder, string? sc
                 message = Start(what, "has a file with unfinished merge marks (<<<<<<<) from version control, so Gum can't read it.");
                 next = "Finish the merge in your version control tool, then check again.";
                 break;
+            case "GUM0048":
+                var stale = error.Details as StaleVariableDetails;
+                message = Start(what, $"still says where its part {stale?.InstanceName ?? "(gone)"} sits"
+                    + (stale?.StateName is { Length: > 0 } inLook && inLook != "Default" ? $" in its look {inLook}" : "")
+                    + ", but it no longer has that part. It's left over from a delete, copy or merge, and does nothing.");
+                next = "Open it in Gum and delete that leftover setting.";
+                break;
             default:
                 return Uncoded(error, file, what, severity);
         }

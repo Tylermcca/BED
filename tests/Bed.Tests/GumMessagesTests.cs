@@ -90,4 +90,22 @@ public sealed class GumMessagesTests
         Assert.False(GumMessages.IsConflictMarkers(null));
         Assert.False(GumMessages.IsUnreadableFile("Something"));
     }
+
+    // GUM0048 (Gum preview 10): a leftover "where this part sits" setting for a part the screen no longer has, said in plain words.
+    [Fact]
+    public void A_leftover_setting_for_a_part_that_is_gone_is_said_plainly()
+    {
+        var project = new Gum.DataTypes.GumProjectSave();
+        project.Screens.Add(new Gum.DataTypes.ScreenSave { Name = "Menu" });
+        var error = new ErrorResult
+        {
+            Code = "GUM0048", ElementName = "Menu", Severity = ErrorSeverity.Warning, Message = "TopRow.Parent is stale.",
+            Details = new StaleVariableDetails { InstanceName = "TopRow", VariableName = "TopRow.Parent", StateName = "Default" },
+        };
+        var finding = new GumWords(project, Path.GetTempPath(), null).Finding(error, "Screens/Menu.gusj");
+        Assert.Equal("GUM0048", finding.Code);
+        Assert.Contains("its part TopRow", finding.Problem.Message);
+        Assert.Contains("no longer has that part", finding.Problem.Message);
+        Assert.Contains("delete that leftover setting", finding.Next);
+    }
 }

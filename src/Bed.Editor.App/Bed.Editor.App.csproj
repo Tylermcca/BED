@@ -19,7 +19,8 @@
     <PackageReference Include="Ahwoo.Brutal.OpenGl" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../../tools/SceneShaderCompiler/SceneShaderCompiler.csproj" ReferenceOutputAssembly="false" Private="false" PrivateAssets="all" />
+    <!-- A build tool run on this PC: a release's RuntimeIdentifier and single-file options must not reach it, or its .dll moves where the Exec below does not look. -->
+    <ProjectReference Include="../../tools/SceneShaderCompiler/SceneShaderCompiler.csproj" ReferenceOutputAssembly="false" Private="false" PrivateAssets="all" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishSingleFile;IncludeNativeLibrariesForSelfExtract;PublishReadyToRun;PublishTrimmed" />
     <EmbeddedResource Include="$(IntermediateOutputPath)scene.vert.spv" LogicalName="BED.Scene.vert.spv" />
     <EmbeddedResource Include="$(IntermediateOutputPath)scene.frag.spv" LogicalName="BED.Scene.frag.spv" />
     <EmbeddedResource Include="$(IntermediateOutputPath)scene-textured.frag.spv" LogicalName="BED.Scene.textured.frag.spv" />

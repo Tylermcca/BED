@@ -137,7 +137,38 @@ public sealed class AssetCatalogProvisioner : IAssetCatalogProvisioner
                 reusable=new(root,projectRoot,files,new(pins,StringComparer.OrdinalIgnoreCase),inputs.ToArray(),problems.ToArray(),warnings.ToArray());
             }
             else reusable=null;
-            return new(browser, catalog, catalog, problems.AsReadOnly()) { Warnings = warnings.AsReadOnly() };
+            var writers = new Dictionary<string,Action<byte[],byte[],string>>();
+            var definitions = new Dictionary<string, Func<byte[]>>();
+            foreach (var entry in browser.Entries)
+            {
+                if (!entry.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) continue;
+                var source = Path.GetFullPath(Path.Combine(root,entry.RelativePath));
+                var definition = Path.ChangeExtension(source,".json");
+                if (!files.Contains(definition) || !files.Contains(source)) continue;
+                byte[] ReadDefinition()
+                {
+                    var current = Files(root);
+                    if (!current.Contains(definition) || !current.Contains(source))
+                        throw new InvalidDataException("Restore the PNG and its matching JSON, then reload.");
+                    using var file = File.OpenRead(definition);
+                    if (file.Length>65536) throw new InvalidDataException("Animation JSON exceeds 64 KiB.");
+                    var json = new byte[(int)file.Length];
+                    file.ReadExactly(json);
+                    return json;
+                }
+                definitions[entry.Guid] = ReadDefinition;
+                writers[entry.Guid] = (expected, replacement, sourceHash) =>
+                {
+                    if (!ReadDefinition().AsSpan().SequenceEqual(expected) ||
+                        !string.Equals(AssetRecord.HashOf(source),sourceHash,StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("The sheet or clips changed on disk. Review your edits before reloading.");
+                    var utf = new System.Text.UTF8Encoding(false,true);
+                    var saved = FileGroup.Write([new GroupFile(definition,utf.GetString(expected),utf.GetString(replacement))]);
+                    if (saved.Failed != null) throw new IOException(saved.Why ?? "Could not save clips.");
+                };
+            }
+            return new(browser, catalog, catalog, problems.AsReadOnly())
+            { Warnings = warnings.AsReadOnly(), SpriteDefinitions = definitions, SpriteWriters = writers };
         }
         catch { catalog.Dispose(); throw; }
     }

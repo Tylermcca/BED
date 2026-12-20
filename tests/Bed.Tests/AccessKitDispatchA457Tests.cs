@@ -11,6 +11,62 @@ public sealed class AccessKitDispatchA457Tests
 {
     private static void Begin() { ImGui.SetNextWindowPos(new float2(20, 20)); ImGui.SetNextWindowSize(new float2(500, 300)); Ui.Begin("Dispatch proof"u8); }
     private static ulong Id(UiRole role) => Ui.Snapshot().Nodes.Single(n => n.Role == role).Id;
+    private sealed class FocusProjection : IAccessKitUpdateSink
+    {
+        public AccessKitProjectedUpdate? Update;
+        public bool TryApply(AccessKitProjectedUpdate update) { Update = update; return true; }
+    }
+
+    [Fact]
+    public void A_passive_item_takes_native_tab_and_reader_focus_without_activation()
+    {
+        using var host = new HeadlessHost { Drawing = false };
+        ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.NavEnableKeyboard;
+        var active = false;
+        void Draw()
+        {
+            Begin();
+            Ui.Button("Previous"u8);
+            Ui.FocusOnly("Read this item###example-item"u8, new float2(120, 30));
+            active |= ImGui.IsItemActive();
+            Ui.Button("Next"u8);
+            Ui.End();
+        }
+        host.Frames(Draw);
+        var passive = Assert.Single(Ui.Snapshot().Nodes, n => n.Role == UiRole.Text);
+        Assert.Equal("Read this item", passive.Label);
+        Assert.Equal(UiActions.Focus, passive.Actions);
+        Assert.Equal(UiActionOutcome.NotAvailable, Ui.RequestAction(passive.Id, UiActions.Invoke).Outcome);
+
+        var previous = Assert.Single(Ui.Snapshot().Nodes, n => n.Label == "Previous");
+        var previousFocus = Ui.RequestAction(previous.Id, UiActions.Focus);
+        host.Frames(Draw);
+        Assert.Equal(UiActionOutcome.Applied, previousFocus.Outcome);
+        Assert.Contains(Ui.Snapshot().Nodes, n => n.Id == previous.Id && n.Focused);
+        // A native Tab can reveal the navigation cursor before advancing from programmatic focus.
+        for (var press = 0; press < 3 && !Ui.Snapshot().Nodes.Any(n => n.Id == passive.Id && n.Focused); press++)
+            host.Press(Draw, ImGuiKey.Tab);
+        Assert.Contains(Ui.Snapshot().Nodes, n => n.Id == passive.Id && n.Focused);
+        host.Press(Draw, ImGuiKey.Enter);
+        Assert.False(active);
+
+        host.Press(Draw, ImGuiKey.Tab);
+        host.Frames(Draw, 2);
+        Assert.Contains(Ui.Snapshot().Nodes, n => n.Label == "Next" && n.Focused);
+        var focus = Ui.RequestAction(passive.Id, UiActions.Focus);
+        host.Frames(Draw);
+        Assert.Equal(UiActionOutcome.Applied, focus.Outcome);
+
+        var projection = new AccessKitProjection();
+        var sink = new FocusProjection();
+        Assert.True(projection.Submit(Ui.Snapshot(), "Focus proof", new UiBounds(0, 0, 1280, 800), 1, 1, sink));
+        var projected = Assert.Single(sink.Update!.ChangedNodes, n => n.SourceId == passive.Id);
+        Assert.Equal(AccessKitProjectedRole.Label, projected.Role);
+        Assert.Equal(passive.Label, projected.Value);
+        Assert.Equal(UiActions.Focus, projected.Actions);
+        Assert.Equal(projected.Id, sink.Update.Focus);
+    }
+
     [Fact]
     public void Invoke_runs_the_existing_return_handler_once_on_the_next_frame_and_not_during_queueing()
     {

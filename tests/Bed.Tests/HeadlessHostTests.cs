@@ -166,6 +166,37 @@ public sealed class HeadlessHostTests
     }
 
     [Fact]
+    public void A_picture_lets_go_of_its_CPU_copy_once_uploaded_and_makes_it_again_when_it_changes()
+    {
+        // L-158: on a Raspberry Pi every picture counted twice, its pixels kept beside the renderer's own.
+        var rgba = new byte[64 * 64 * 4];
+        Array.Fill(rgba, (byte)200);
+        PictureTexture.DropCpuCopies = true;
+        try
+        {
+            using var host = new HeadlessHost(64, 64) { Drawing = false };
+            var picture = new PictureTexture();
+            host.Frame(() => { picture.Update(64, 64, rgba, 1); ImGui.GetBackgroundDrawList().AddImage(picture.Ref, new(0, 0), new(64, 64)); });
+            Assert.Equal(ImTextureStatus.OK, picture.State.Status);
+            host.Frame(() => { PictureTexture.Tick(); ImGui.GetBackgroundDrawList().AddImage(picture.Ref, new(0, 0), new(64, 64)); });
+            Assert.False(picture.HoldsPixels);
+            var id = picture.State.Id;
+            host.Frame(() => { picture.Update(64, 64, rgba, 2); ImGui.GetBackgroundDrawList().AddImage(picture.Ref, new(0, 0), new(64, 64)); });
+            Assert.Equal((ImTextureStatus.OK, id), picture.State);   // updated in place, not made again
+            host.Frame(() => { PictureTexture.Tick(); ImGui.GetBackgroundDrawList().AddImage(picture.Ref, new(0, 0), new(64, 64)); });
+            Assert.False(picture.HoldsPixels);
+            // L-162: a renderer that wants the texture made again finds pixels there, though nothing updated the picture.
+            picture.AskedAgain();
+            host.Frame(() => { PictureTexture.Tick(); Assert.True(picture.HoldsPixels); ImGui.GetBackgroundDrawList().AddImage(picture.Ref, new(0, 0), new(64, 64)); });
+            Assert.Equal(ImTextureStatus.OK, picture.State.Status);
+            host.Frame(() => { picture.Update(64, 64, rgba, 2); ImGui.GetBackgroundDrawList().AddImage(picture.Ref, new(0, 0), new(64, 64)); });
+            Assert.Equal(ImTextureStatus.OK, picture.State.Status);   // the same version copied in again after the blank refill
+            picture.Dispose();
+        }
+        finally { PictureTexture.DropCpuCopies = false; }
+    }
+
+    [Fact]
     public void The_clipboard_is_the_hosts_own_and_starts_empty()
     {
         using (var host = new HeadlessHost(64, 64))

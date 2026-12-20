@@ -27,13 +27,12 @@ public sealed class AccessKitNativeWindowApi : IAccessKitWindowApi
     private static long nextReceiver;
     private static readonly ActivationCallback Activation = Activate;
     private static readonly ActionCallback ReceiveAction = CopyAndReleaseAction;
-    /// <summary>Requires Windows x64 without loading the DLL yet.</summary>
+    /// <summary>Requires Windows x64; loads the DLL from <see cref="AccessKitLibrary.Folder"/>.</summary>
     public AccessKitNativeWindowApi()
     {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             throw new PlatformNotSupportedException("AccessKit C 0.23.2 is packaged only for Windows x64.");
-        if (!File.Exists(Path.Combine(AppContext.BaseDirectory, "accesskit.dll")))
-            throw new DllNotFoundException("The packaged accesskit.dll must be beside the BED host.");
+        AccessKitLibrary.Load();
     }
     private void CheckThread()
     {

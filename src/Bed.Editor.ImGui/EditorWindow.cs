@@ -773,6 +773,7 @@ public sealed partial class EditorWindow<TDoc> where TDoc : class
     }
 
     // Each open panel in its own frame. A panel that throws is closed and reported; the editor carries on.
+    private int focusTimelineAt = -1;
     private void Panels()
     {
         var below = 0f;
@@ -790,6 +791,13 @@ public sealed partial class EditorWindow<TDoc> where TDoc : class
             ImGui.SetNextWindowSize(new float2(panel.Width, panel.Height), ImGuiCond.FirstUseEver);
             below += panel.Height + 10;
             var fresh = centre is not null && panel.Side != PanelSide.Centre && ImGui.Internal.FindWindowByName($"{panel.Title}###panel.{panel.Id}").IsNull();
+            if (panel.Id=="project.timeline")
+            {
+                if (ImGui.Internal.FindWindowByName($"{panel.Title}###panel.{panel.Id}").IsNull())
+                    focusTimelineAt=ImGui.GetFrameCount()+1;
+                if (focusTimelineAt==ImGui.GetFrameCount()) ImGui.SetNextWindowFocus();
+            }
+            if (fresh && panel.Id == "project.sprites") ImGui.SetNextWindowFocus();
             if (Ui.Begin($"{panel.Title}###panel.{panel.Id}", ref open))
                 try { panel.Draw(); }
                 catch (Exception e)
@@ -1030,7 +1038,7 @@ public sealed partial class EditorWindow<TDoc> where TDoc : class
         strays.Clear();
         ImGui.Internal.DockBuilderFinish(space);
     }
-    private static bool RightTabPanel(Panel panel)=>panel.Id is "scene2.physics" or "project.references" or "project.proposals";
+    private static bool RightTabPanel(Panel panel)=>panel.Id is "project.sprites" or "scene2.physics" or "project.references" or "project.proposals";
     private static bool BottomPanel(Panel panel)=>panel.Id is "project.files" or "project.checks" or "scene2.assets" or "scene2.prefabs" || panel.Title=="Assets";
     private void BuildLayout(ImGuiID space, float2 size)
     {

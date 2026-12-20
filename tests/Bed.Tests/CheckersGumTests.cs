@@ -28,6 +28,45 @@ public sealed class CheckersGumTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Disposing_the_picture_that_owns_Gum_leaves_its_project_loaded_only_when_asked(bool keep)
+    {
+        // L-172: a Raspberry Pi freed a scene's pages and spent 8 s loading Gum's project again for the next screen.
+        var was = GumScreenPicture.KeepProjectLoaded;
+        using var other = new GumScreenPicture(Project, 720, 200);   // disposed last, with the setting put back: Gum free again
+        GumScreenPicture.KeepProjectLoaded = keep;
+        try
+        {
+            Assert.True(other.Show("MatchPanel"), other.Problem);
+            other.Frame(0);
+            var owner = new GumScreenPicture(Project, 720, 200);
+            Assert.True(owner.Show("MatchPanel"), owner.Problem);
+            owner.Frame(0);   // owns Gum now
+            owner.Dispose();
+            Assert.Equal(!keep, GumScreenPicture.GumIsFree);
+            var loads = GumScreenPicture.FullLoads;
+            other.Set("TurnText.Text", "After the owner went.");
+            other.Frame(0.05);
+            Assert.True(other.Drawn, other.Problem);
+            Assert.Equal(keep ? loads : loads + 1, GumScreenPicture.FullLoads);   // switched in, or loaded from the start
+            Assert.Equal("After the owner went.", Assert.Single(other.Parts(), p => p.Name == "TurnText").Words);
+            // L-174: an owner used a while ago (other Gum calls since, a page made ahead on another thread) still lets a new picture of the
+            // project switch in, and is itself drawn again without loading the project again.
+            GumLibrary.Run(() => 0); GumLibrary.Run(() => 0);
+            using var late = new GumScreenPicture(Project, 720, 200);
+            Assert.True(late.Show("MatchPanel"), late.Problem);
+            loads = GumScreenPicture.FullLoads;
+            late.Frame(0.1);
+            Assert.True(late.Drawn, late.Problem);
+            GumLibrary.Run(() => 0);
+            late.Frame(0.15);
+            Assert.Equal(keep ? loads : loads + 1, GumScreenPicture.FullLoads);
+        }
+        finally { GumScreenPicture.KeepProjectLoaded = was; }
+    }
+
     [Fact]
     public void The_match_strip_shows_what_the_game_sets_and_lists_its_parts_with_their_words()
     {
